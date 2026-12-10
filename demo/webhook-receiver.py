@@ -2,7 +2,7 @@ import json
 import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Lock
-from time import sleep
+from time import sleep, time_ns
 
 
 DELAY_MILLISECONDS = int(os.environ.get("WEBHOOK_DELAY_MILLIS", "250"))
@@ -27,6 +27,7 @@ class WebhookHandler(BaseHTTPRequestHandler):
         self.wfile.write(b'{"status":"UP"}')
 
     def do_POST(self):
+        received_at_millis = time_ns() // 1_000_000
         if self.path not in (
             "/webhooks",
             "/webhooks/delay",
@@ -42,6 +43,7 @@ class WebhookHandler(BaseHTTPRequestHandler):
             "deliveryId": self.headers.get("X-HookRelay-Delivery"),
             "timestamp": self.headers.get("X-HookRelay-Timestamp"),
             "signature": self.headers.get("X-HookRelay-Signature"),
+            "receivedAtEpochMillis": received_at_millis,
             "payload": parsed_payload,
         }
 
@@ -81,6 +83,8 @@ class WebhookHandler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    server = ThreadingHTTPServer(("0.0.0.0", 8081), WebhookHandler)
-    print("webhook receiver listening on 8081", flush=True)
+    host = os.environ.get("WEBHOOK_LISTEN_HOST", "0.0.0.0")
+    port = int(os.environ.get("WEBHOOK_LISTEN_PORT", "8081"))
+    server = ThreadingHTTPServer((host, port), WebhookHandler)
+    print(f"webhook receiver listening on {port}", flush=True)
     server.serve_forever()

@@ -47,11 +47,13 @@ import java.time.Clock
 import java.time.Duration
 import java.time.Instant
 import java.time.ZoneOffset
+import java.time.ZoneId
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import javax.sql.DataSource
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -665,8 +667,85 @@ class PostgreSqlIntegrationTest {
         }
     }
 
-    private fun insertSubscription(eventType: String): UUID {
-        val subscriptionId = UUID.randomUUID()
+    @Test
+    fun `cursor가 있으면 UUID 다음 수신자부터 고르고 없으면 기존 FIFO를 유지한다`() {
+        val first = insertSubscription("order.created", UUID.fromString("10000000-0000-0000-0000-000000000000"))
+        val second = insertSubscription("order.created", UUID.fromString("20000000-0000-0000-0000-000000000000"))
+        val third = insertSubscription("order.created", UUID.fromString("30000000-0000-0000-0000-000000000000"))
+        eventIntakeService.accept(eventCommand("ring-one", "{}"))
+        eventIntakeService.accept(eventCommand("ring-two", "{}"))
+        jdbcTemplate.update("UPDATE webhook_deliveries SET next_attempt_at = ?", Timestamp.from(now))
+        jdbcTemplate.update(
+            "UPDATE webhook_deliveries SET next_attempt_at = ? WHERE subscription_id = ?",
+            Timestamp.from(now.minusSeconds(1)),
+            first,
+        )
+
+        val fifo = deliveryQueue.claim(1, Duration.ofSeconds(10), now).single()
+        assertEquals(first, fifo.subscriptionId)
+        val afterFirst = deliveryQueue.claim(1, Duration.ofSeconds(10), now, first).single()
+        assertEquals(second, afterFirst.subscriptionId)
+        val afterSecond = deliveryQueue.claim(1, Duration.ofSeconds(10), now, second).single()
+        assertEquals(third, afterSecond.subscriptionId)
+        val wrapped = deliveryQueue.claim(1, Duration.ofSeconds(10), now, third).single()
+        assertEquals(first, wrapped.subscriptionId)
+    }
+
+    @Test
+    fun `전달 중 준비된 다른 수신자를 다음에 처리하고 한 건씩만 lease한다`() {
+        val slow = insertSubscription("order.created", UUID.fromString("10000000-0000-0000-0000-000000000000"))
+        val healthy = insertSubscription("order.created", UUID.fromString("20000000-0000-0000-0000-000000000000"))
+        eventIntakeService.accept(eventCommand("late-ready-one", "{}"))
+        eventIntakeService.accept(eventCommand("late-ready-two", "{}"))
+        jdbcTemplate.update("UPDATE webhook_deliveries SET next_attempt_at = ?", Timestamp.from(now))
+        jdbcTemplate.update(
+            "UPDATE webhook_deliveries SET next_attempt_at = ? WHERE subscription_id = ?",
+            Timestamp.from(now.plusSeconds(1)),
+            healthy,
+        )
+        val current = AtomicReference(now)
+        val clock = object : Clock() {
+            override fun getZone(): ZoneId = ZoneOffset.UTC
+            override fun withZone(zone: ZoneId): Clock = this
+            override fun instant(): Instant = current.get()
+        }
+        val sent = mutableListOf<UUID>()
+        val http = WebhookHttpClient { request ->
+            assertEquals(
+                1,
+                jdbcTemplate.queryForObject(
+                    "SELECT COUNT(*) FROM webhook_deliveries WHERE status = 'PROCESSING'",
+                    Int::class.java,
+                ),
+            )
+            sent += checkNotNull(
+                jdbcTemplate.queryForObject(
+                    "SELECT subscription_id FROM webhook_deliveries WHERE id = ?",
+                    UUID::class.java,
+                    UUID.fromString(request.deliveryId),
+                ),
+            )
+            current.set(now.plusSeconds(1))
+            WebhookHttpResponse(204, null)
+        }
+
+        assertEquals(4, worker(http, now, batchSize = 4, clock = clock).processBatch())
+
+        assertEquals(listOf(slow, healthy, slow, healthy), sent)
+        assertEquals(4, count("webhook_delivery_attempts"))
+        assertEquals(
+            4,
+            jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM webhook_deliveries WHERE status = 'SUCCEEDED' AND attempt_count = 1",
+                Int::class.java,
+            ),
+        )
+    }
+
+    private fun insertSubscription(
+        eventType: String,
+        subscriptionId: UUID = UUID.randomUUID(),
+    ): UUID {
         jdbcTemplate.update(
             """
             INSERT INTO webhook_subscriptions (
@@ -761,7 +840,12 @@ class PostgreSqlIntegrationTest {
         ),
     ).toInstant()
 
-    private fun worker(httpClient: WebhookHttpClient, instant: Instant): WebhookDeliveryWorker =
+    private fun worker(
+        httpClient: WebhookHttpClient,
+        instant: Instant,
+        batchSize: Int = 1,
+        clock: Clock = Clock.fixed(instant, ZoneOffset.UTC),
+    ): WebhookDeliveryWorker =
         WebhookDeliveryWorker(
             deliveryQueue = deliveryQueue,
             httpClient = httpClient,
@@ -773,8 +857,8 @@ class PostgreSqlIntegrationTest {
             ),
             retryPolicy = RetryPolicy(random = { 0.5 }),
             deliveryMetrics = DeliveryMetrics(SimpleMeterRegistry()),
-            clock = Clock.fixed(instant, ZoneOffset.UTC),
-            batchSize = 1,
+            clock = clock,
+            batchSize = batchSize,
             leaseSeconds = 30,
             requestTimeoutSeconds = 5,
         )

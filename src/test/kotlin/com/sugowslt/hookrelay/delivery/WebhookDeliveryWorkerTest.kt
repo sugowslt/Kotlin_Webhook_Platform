@@ -11,10 +11,16 @@ import java.time.Duration
 import java.time.Instant
 import java.time.ZoneOffset
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
+import kotlin.test.assertTrue
 
 class WebhookDeliveryWorkerTest {
     private val now = Instant.parse("2026-09-11T00:00:00Z")
@@ -40,7 +46,7 @@ class WebhookDeliveryWorkerTest {
         val resolution = assertIs<DeliveryResolution.Succeeded>(queue.resolution)
         assertEquals(204, resolution.statusCode)
         assertEquals(1.0, claimedCount())
-        assertEquals(1L, claimCount("succeeded"))
+        assertEquals(2L, claimCount("succeeded"))
         assertEquals(1L, processingCount("succeeded"))
         assertEquals(
             signatureService.sign(
@@ -96,11 +102,16 @@ class WebhookDeliveryWorkerTest {
 
     @Test
     fun `한 작업의 예기치 않은 오류가 다음 작업을 막지 않는다`() {
-        val deliveries = listOf(claimedDelivery(), claimedDelivery())
+        val deliveries = ArrayDeque(listOf(claimedDelivery(), claimedDelivery()))
         var recordedCount = 0
         val queue = object : DeliveryQueue {
-            override fun claim(batchSize: Int, leaseDuration: Duration, now: Instant): List<ClaimedDelivery> =
-                deliveries
+            override fun claim(
+                batchSize: Int,
+                leaseDuration: Duration,
+                now: Instant,
+                afterSubscriptionId: UUID?,
+            ): List<ClaimedDelivery> =
+                listOfNotNull(deliveries.removeFirstOrNull())
 
             override fun recordResult(
                 delivery: ClaimedDelivery,
@@ -130,9 +141,15 @@ class WebhookDeliveryWorkerTest {
     @Test
     fun `lease를 잃은 결과는 별도 지표로 기록한다`() {
         val delivery = claimedDelivery()
+        var available = true
         val queue = object : DeliveryQueue {
-            override fun claim(batchSize: Int, leaseDuration: Duration, now: Instant): List<ClaimedDelivery> =
-                listOf(delivery)
+            override fun claim(
+                batchSize: Int,
+                leaseDuration: Duration,
+                now: Instant,
+                afterSubscriptionId: UUID?,
+            ): List<ClaimedDelivery> =
+                if (available) listOf(delivery).also { available = false } else emptyList()
 
             override fun recordResult(
                 delivery: ClaimedDelivery,
@@ -151,7 +168,12 @@ class WebhookDeliveryWorkerTest {
     @Test
     fun `작업 선점 실패도 지표로 기록하고 예외를 전달한다`() {
         val queue = object : DeliveryQueue {
-            override fun claim(batchSize: Int, leaseDuration: Duration, now: Instant): List<ClaimedDelivery> {
+            override fun claim(
+                batchSize: Int,
+                leaseDuration: Duration,
+                now: Instant,
+                afterSubscriptionId: UUID?,
+            ): List<ClaimedDelivery> {
                 throw IllegalStateException("claim failed")
             }
 
@@ -172,8 +194,173 @@ class WebhookDeliveryWorkerTest {
         assertEquals(0L, claimCount("succeeded"))
     }
 
+    @Test
+    fun `전달 중 새 수신자가 준비되면 다음 선점에 반영하고 기존 수신자도 계속 처리한다`() {
+        val first = claimedDelivery()
+        val second = claimedDelivery().copy(subscriptionId = first.subscriptionId)
+        val healthy = claimedDelivery()
+        var healthyReady = false
+        val queue = ScriptedQueue { claimNumber, cursor ->
+            when (claimNumber) {
+                1 -> {
+                    assertEquals(null, cursor)
+                    first
+                }
+                2 -> {
+                    assertTrue(healthyReady)
+                    assertEquals(first.subscriptionId, cursor)
+                    healthy
+                }
+                3 -> {
+                    assertEquals(healthy.subscriptionId, cursor)
+                    second
+                }
+                else -> null
+            }
+        }
+        val sent = mutableListOf<String>()
+        val worker = worker(queue) { request ->
+            sent += request.deliveryId
+            if (request.deliveryId == first.id.toString()) {
+                assertEquals(1, queue.claims)
+                healthyReady = true
+            }
+            WebhookHttpResponse(204, null)
+        }
+
+        assertEquals(3, worker.processBatch())
+        assertEquals(listOf(first.id, healthy.id, second.id).map(UUID::toString), sent)
+        assertEquals(4L, claimCount("succeeded"))
+        assertEquals(3.0, claimedCount())
+    }
+
+    @Test
+    fun `크기 1인 poll과 빈 poll 뒤에도 마지막 수신자 위치를 유지한다`() {
+        val first = claimedDelivery()
+        val healthy = claimedDelivery()
+        val queue = ScriptedQueue { claimNumber, cursor ->
+            when (claimNumber) {
+                1 -> first.also { assertEquals(null, cursor) }
+                2 -> null.also { assertEquals(first.subscriptionId, cursor) }
+                3 -> healthy.also { assertEquals(first.subscriptionId, cursor) }
+                else -> error("unexpected claim")
+            }
+        }
+        val worker = worker(queue, batchSize = 1) { WebhookHttpResponse(204, null) }
+
+        assertEquals(1, worker.processBatch())
+        assertEquals(0, worker.processBatch())
+        assertEquals(1, worker.processBatch())
+        assertEquals(3, queue.claims)
+    }
+
+    @Test
+    fun `준비된 작업이 계속 있어도 poll 예산을 넘지 않는다`() {
+        val queue = ScriptedQueue { _, _ -> claimedDelivery() }
+        val worker = worker(queue, batchSize = 2) { WebhookHttpResponse(204, null) }
+
+        assertEquals(2, worker.processBatch())
+        assertEquals(2, queue.claims)
+        assertEquals(2, queue.recorded)
+        assertEquals(2L, claimCount("succeeded"))
+    }
+
+    @Test
+    fun `중단된 HTTP 요청은 결과를 남기고 다음 작업을 선점하지 않는다`() {
+        val queue = ScriptedQueue { _, _ -> claimedDelivery() }
+        val worker = worker(queue) { throw InterruptedException("worker stopping") }
+
+        try {
+            assertEquals(1, worker.processBatch())
+            assertTrue(Thread.currentThread().isInterrupted)
+            assertEquals(1, queue.claims)
+            assertEquals(1, queue.recorded)
+            assertEquals(1L, processingCount("retry_scheduled"))
+        } finally {
+            Thread.interrupted()
+        }
+    }
+
+    @Test
+    fun `같은 worker의 동시 poll은 HTTP 요청과 cursor 갱신을 직렬화한다`() {
+        val first = claimedDelivery()
+        val second = claimedDelivery()
+        val started = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val secondEntered = CountDownLatch(1)
+        val inFlight = AtomicInteger()
+        val maxInFlight = AtomicInteger()
+        val queue = ScriptedQueue { claimNumber, cursor ->
+            when (claimNumber) {
+                1 -> first
+                2 -> second.also { assertEquals(first.subscriptionId, cursor) }
+                else -> error("unexpected claim")
+            }
+        }
+        val worker = worker(queue, batchSize = 1) { request ->
+            val active = inFlight.incrementAndGet()
+            maxInFlight.updateAndGet { maxOf(it, active) }
+            try {
+                if (request.deliveryId == first.id.toString()) {
+                    started.countDown()
+                    assertTrue(release.await(5, TimeUnit.SECONDS))
+                }
+                WebhookHttpResponse(204, null)
+            } finally {
+                inFlight.decrementAndGet()
+            }
+        }
+        val executor = Executors.newFixedThreadPool(2)
+        try {
+            val one = executor.submit<Int> { worker.processBatch() }
+            assertTrue(started.await(5, TimeUnit.SECONDS))
+            val two = executor.submit<Int> {
+                secondEntered.countDown()
+                worker.processBatch()
+            }
+            assertTrue(secondEntered.await(5, TimeUnit.SECONDS))
+            assertFailsWith<TimeoutException> { two.get(200, TimeUnit.MILLISECONDS) }
+            release.countDown()
+            assertEquals(1, one.get(5, TimeUnit.SECONDS))
+            assertEquals(1, two.get(5, TimeUnit.SECONDS))
+            assertEquals(1, maxInFlight.get())
+            assertEquals(2, queue.recorded)
+        } finally {
+            release.countDown()
+            executor.shutdownNow()
+        }
+    }
+
+    private class ScriptedQueue(
+        private val next: (Int, UUID?) -> ClaimedDelivery?,
+    ) : DeliveryQueue {
+        var claims = 0
+        var recorded = 0
+
+        override fun claim(
+            batchSize: Int,
+            leaseDuration: Duration,
+            now: Instant,
+            afterSubscriptionId: UUID?,
+        ): List<ClaimedDelivery> {
+            assertEquals(1, batchSize)
+            claims += 1
+            return listOfNotNull(next(claims, afterSubscriptionId))
+        }
+
+        override fun recordResult(
+            delivery: ClaimedDelivery,
+            resolution: DeliveryResolution,
+            finishedAt: Instant,
+        ): Boolean {
+            recorded += 1
+            return true
+        }
+    }
+
     private fun worker(
         queue: DeliveryQueue,
+        batchSize: Int = 20,
         httpClient: WebhookHttpClient,
     ): WebhookDeliveryWorker {
         meterRegistry = SimpleMeterRegistry()
@@ -185,7 +372,7 @@ class WebhookDeliveryWorkerTest {
             retryPolicy = RetryPolicy(random = { 0.5 }),
             deliveryMetrics = DeliveryMetrics(meterRegistry),
             clock = Clock.fixed(now, ZoneOffset.UTC),
-            batchSize = 20,
+            batchSize = batchSize,
             leaseSeconds = 30,
             requestTimeoutSeconds = 5,
         )
@@ -225,9 +412,15 @@ class WebhookDeliveryWorkerTest {
         val delivery: ClaimedDelivery,
     ) : DeliveryQueue {
         var resolution: DeliveryResolution? = null
+        private var available = true
 
-        override fun claim(batchSize: Int, leaseDuration: Duration, now: Instant): List<ClaimedDelivery> =
-            listOf(delivery)
+        override fun claim(
+            batchSize: Int,
+            leaseDuration: Duration,
+            now: Instant,
+            afterSubscriptionId: UUID?,
+        ): List<ClaimedDelivery> =
+            if (available) listOf(delivery).also { available = false } else emptyList()
 
         override fun recordResult(
             delivery: ClaimedDelivery,

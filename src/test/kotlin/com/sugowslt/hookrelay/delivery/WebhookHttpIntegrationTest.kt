@@ -137,7 +137,12 @@ class WebhookHttpIntegrationTest {
     ) : DeliveryQueue {
         var resolution: DeliveryResolution? = null
 
-        override fun claim(batchSize: Int, leaseDuration: Duration, now: Instant): List<ClaimedDelivery> =
+        override fun claim(
+            batchSize: Int,
+            leaseDuration: Duration,
+            now: Instant,
+            afterSubscriptionId: UUID?,
+        ): List<ClaimedDelivery> =
             listOf(delivery)
 
         override fun recordResult(

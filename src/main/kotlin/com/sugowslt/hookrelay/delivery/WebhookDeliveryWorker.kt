@@ -12,6 +12,7 @@ import java.io.IOException
 import java.time.Clock
 import java.time.Duration
 import java.time.Instant
+import java.util.UUID
 
 @Component
 @ConditionalOnBooleanProperty(prefix = "hook-relay.worker", name = ["enabled"], matchIfMissing = true)
@@ -29,6 +30,8 @@ class WebhookDeliveryWorker(
 ) {
     private val log = LoggerFactory.getLogger(WebhookDeliveryWorker::class.java)
 
+    private var lastSubscriptionId: UUID? = null
+
     init {
         require(batchSize in 1..100) { "batchSize must be between 1 and 100" }
         require(leaseSeconds > 0) { "leaseSeconds must be positive" }
@@ -36,21 +39,12 @@ class WebhookDeliveryWorker(
     }
 
     @Scheduled(fixedDelayString = "\${hook-relay.worker.poll-interval-millis:1000}")
+    @Synchronized
     fun processBatch(): Int {
-        val claimSample = deliveryMetrics.startClaim()
-        val claimed = try {
-            deliveryQueue.claim(
-                batchSize = batchSize,
-                leaseDuration = Duration.ofSeconds(leaseSeconds),
-                now = Instant.now(clock),
-            )
-        } catch (exception: RuntimeException) {
-            deliveryMetrics.recordClaim(claimSample, DeliveryClaimMetricOutcome.FAILED)
-            throw exception
-        }
-        deliveryMetrics.recordClaim(claimSample, DeliveryClaimMetricOutcome.SUCCEEDED)
-        deliveryMetrics.recordClaimed(claimed.size)
-        claimed.forEach { delivery ->
+        var processed = 0
+        while (processed < batchSize && !Thread.currentThread().isInterrupted) {
+            val delivery = claimNext() ?: break
+            lastSubscriptionId = delivery.subscriptionId
             val sample = deliveryMetrics.startProcessing()
             val outcome = try {
                 process(delivery)
@@ -59,8 +53,27 @@ class WebhookDeliveryWorker(
                 DeliveryMetricOutcome.PROCESSING_ERROR
             }
             deliveryMetrics.recordProcessing(sample, outcome)
+            processed += 1
         }
-        return claimed.size
+        return processed
+    }
+
+    private fun claimNext(): ClaimedDelivery? {
+        val claimSample = deliveryMetrics.startClaim()
+        val claimed = try {
+            deliveryQueue.claim(
+                batchSize = 1,
+                leaseDuration = Duration.ofSeconds(leaseSeconds),
+                now = Instant.now(clock),
+                afterSubscriptionId = lastSubscriptionId,
+            )
+        } catch (exception: RuntimeException) {
+            deliveryMetrics.recordClaim(claimSample, DeliveryClaimMetricOutcome.FAILED)
+            throw exception
+        }
+        deliveryMetrics.recordClaim(claimSample, DeliveryClaimMetricOutcome.SUCCEEDED)
+        deliveryMetrics.recordClaimed(claimed.size)
+        return claimed.singleOrNull()
     }
 
     private fun process(delivery: ClaimedDelivery): DeliveryMetricOutcome {

@@ -10,7 +10,12 @@ import java.time.Instant
 import java.util.UUID
 
 interface DeliveryQueue {
-    fun claim(batchSize: Int, leaseDuration: Duration, now: Instant): List<ClaimedDelivery>
+    fun claim(
+        batchSize: Int,
+        leaseDuration: Duration,
+        now: Instant,
+        afterSubscriptionId: UUID? = null,
+    ): List<ClaimedDelivery>
 
     fun recordResult(delivery: ClaimedDelivery, resolution: DeliveryResolution, finishedAt: Instant): Boolean
 }
@@ -60,7 +65,12 @@ class JdbcDeliveryQueue(
     private val jdbcTemplate: NamedParameterJdbcTemplate,
 ) : DeliveryQueue {
     @Transactional
-    override fun claim(batchSize: Int, leaseDuration: Duration, now: Instant): List<ClaimedDelivery> {
+    override fun claim(
+        batchSize: Int,
+        leaseDuration: Duration,
+        now: Instant,
+        afterSubscriptionId: UUID?,
+    ): List<ClaimedDelivery> {
         require(batchSize in 1..100) { "batchSize must be between 1 and 100" }
         require(!leaseDuration.isNegative && !leaseDuration.isZero) { "leaseDuration must be positive" }
 
@@ -70,6 +80,7 @@ class JdbcDeliveryQueue(
             .addValue("leaseUntil", Timestamp.from(now.plus(leaseDuration)))
             .addValue("leaseToken", leaseToken)
             .addValue("batchSize", batchSize)
+            .addValue("afterSubscriptionId", afterSubscriptionId)
 
         return jdbcTemplate.query(CLAIM_SQL, parameters) { resultSet, _ ->
             ClaimedDelivery(
@@ -160,7 +171,13 @@ class JdbcDeliveryQueue(
 
         private val CLAIM_SQL = """
             WITH candidates AS (
-                SELECT id
+                SELECT id,
+                       CASE
+                           WHEN CAST(:afterSubscriptionId AS uuid) IS NULL THEN 0
+                           WHEN subscription_id > CAST(:afterSubscriptionId AS uuid) THEN 0
+                           ELSE 1
+                       END AS recipient_ring,
+                       CASE WHEN CAST(:afterSubscriptionId AS uuid) IS NOT NULL THEN subscription_id END AS recipient_order
                 FROM webhook_deliveries
                 WHERE (
                     status IN ('PENDING', 'RETRY_WAIT')
@@ -169,7 +186,7 @@ class JdbcDeliveryQueue(
                     status = 'PROCESSING'
                     AND lease_until <= :now
                 )
-                ORDER BY next_attempt_at, id
+                ORDER BY recipient_ring, recipient_order, next_attempt_at, id
                 FOR UPDATE SKIP LOCKED
                 LIMIT :batchSize
             ), claimed AS (
@@ -180,7 +197,7 @@ class JdbcDeliveryQueue(
                     updated_at = :now
                 FROM candidates
                 WHERE delivery.id = candidates.id
-                RETURNING delivery.*
+                RETURNING delivery.*, candidates.recipient_ring, candidates.recipient_order
             )
             SELECT claimed.id,
                    claimed.event_id,
@@ -194,7 +211,7 @@ class JdbcDeliveryQueue(
             FROM claimed
             JOIN webhook_events event ON event.id = claimed.event_id
             JOIN webhook_subscriptions subscription ON subscription.id = claimed.subscription_id
-            ORDER BY claimed.next_attempt_at, claimed.id
+            ORDER BY claimed.recipient_ring, claimed.recipient_order, claimed.next_attempt_at, claimed.id
         """.trimIndent()
 
         private val UPDATE_RESULT_SQL = """

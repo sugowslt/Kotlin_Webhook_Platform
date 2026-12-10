@@ -17,6 +17,7 @@ Webhook 이벤트를 비동기로 전달하고 실패한 요청을 재시도하�
 - Flyway 초기 schema
 - `FOR UPDATE SKIP LOCKED`와 lease token 기반 작업 선점
 - Worker 강제 종료 후 lease 만료 작업 재선점
+- 전송 직전 한 건 선점과 구독 순환 처리로 수신처 간 대기시간 격리
 - HMAC 서명 HTTP 전달과 시도 이력 저장
 - `Retry-After`와 지수 backoff를 반영한 재시도
 - `FAILED`·`DEAD_LETTER` 전달의 수동 재전송 API
@@ -34,6 +35,8 @@ Webhook 이벤트를 비동기로 전달하고 실패한 요청을 재시도하�
 Worker 실행 경로와 실패 분류는 단위 테스트로 확인했습니다. Flyway schema, 트랜잭션 rollback, 작업 선점 SQL과 lease 재선점은 Testcontainers PostgreSQL에서 검증했습니다. 두 Worker를 함께 실행한 테스트에서는 첫 Worker가 전달 중인 작업을 두 번째 Worker가 다시 선점하지 않는 것도 확인했습니다. Compose에서는 HTTP 응답 대기 중 Worker를 `SIGKILL`로 종료하고, 재기동한 Worker가 lease 만료 후 같은 전달 ID를 복구하는 과정을 확인했습니다. WireMock에서는 실제 HTTP 본문과 HMAC 헤더, `Retry-After`, redirect 차단을 확인했습니다. Micrometer 지표는 결과별 기록과 Prometheus scrape 응답까지 검증했습니다.
 
 2026-09-15 로컬 Java 17과 Docker 29.7.2 환경에서 전체 테스트 64개가 통과했습니다. 실패 0개, 오류 0개, skipped 0개이며 PostgreSQL 17 Testcontainers 통합 테스트 21개와 WireMock HTTP 통합 테스트 3개가 포함됩니다. 인터넷 외부 주소로 요청을 보내지는 않았습니다.
+
+2026-12-10에는 느린 수신처 A의 작업이 정상 수신처 B의 전달을 지연시키는 문제를 검증했습니다. Worker는 전송 전에 한 건씩 선점하고 준비된 구독을 돌아가며 처리합니다. PostgreSQL 17.11과 단일 Worker로 A의 응답을 400ms 늦춰 변경 전후를 각 5회 비교했습니다. B의 접수→첫 HTTP 시도 대기시간 p95 중앙값이 5.84초에서 1.92초로 줄었고, 회차당 선점 조회는 2회에서 19회로 늘었습니다. 비교 실험의 전달 360건과 전체 테스트 71개가 모두 통과했습니다. [수신처 격리 재현 절차](docs/recipient-isolation.md)
 
 ## 동작 흐름
 
@@ -228,6 +231,7 @@ curl -X POST http://localhost:8080/api/v1/deliveries/{deliveryId}/redeliveries \
 - [이벤트 접수 부하 측정](docs/load-test.md)
 - [Worker HTTP 전달 처리량 측정](docs/worker-throughput.md)
 - [다중 Worker 확장 측정](docs/worker-scaling.md)
+- [느린 수신처의 영향 측정](docs/recipient-isolation.md)
 - [작업 대기열 적체 관측](docs/backlog-observability.md)
 - [Docker Compose 로컬 시연](docs/demo.md)
 
