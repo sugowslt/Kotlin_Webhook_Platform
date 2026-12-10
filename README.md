@@ -42,7 +42,7 @@ Worker 실행 경로와 실패 분류는 단위 테스트로 확인했습니다.
 
 ```mermaid
 flowchart LR
-    Publisher["이벤트 발행자"] -->|"POST /events"| API["Event API"]
+    Publisher["이벤트 발행자"] -->|"POST /api/v1/events/{eventType}"| API["Event API"]
     API -->|"이벤트와 전달 작업 저장"| DB[("PostgreSQL")]
     DB -->|"SKIP LOCKED로 작업 선점"| Worker["Delivery Worker"]
     Worker -->|"HMAC 서명 요청"| Target["Webhook 서버"]
@@ -55,6 +55,28 @@ flowchart LR
     DeadLetter --> Manual
     Manual --> DB
     Worker --> Metrics["전달 지표와 감사 기록"]
+```
+
+### 느린 수신처와 정상 수신처
+
+두 구독에 전달할 작업이 준비된 경우, 단일 Worker는 전송 직전에 한 건을 선점하고 구독을 번갈아 처리합니다.
+
+```mermaid
+sequenceDiagram
+    participant Worker as 단일 Worker
+    participant Queue as PostgreSQL 큐
+    participant A as 느린 수신처 A
+    participant B as 정상 수신처 B
+
+    Worker->>Queue: A 작업 1건 선점
+    Worker->>A: HTTP 요청
+    Note over Queue,B: A의 응답을 기다리는 동안 B 작업이 준비됨
+    A-->>Worker: 응답
+    Worker->>Queue: A의 시도 결과 기록
+    Worker->>Queue: B 작업 1건 선점
+    Worker->>B: 첫 HTTP 요청
+    B-->>Worker: 응답
+    Worker->>Queue: B의 시도 결과 기록
 ```
 
 ## 설계 기준
