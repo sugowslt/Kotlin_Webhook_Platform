@@ -11,6 +11,7 @@ import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { parseArgs, promisify } from 'node:util';
+import { p95, summarizeDeliveries, summarizeTrials } from './recipient-isolation-results.mjs';
 
 const { values: args } = parseArgs({ options: {
   baseline: { type: 'string' },
@@ -20,26 +21,49 @@ const { values: args } = parseArgs({ options: {
   rounds: { type: 'string', default: '5' },
   python: { type: 'string', default: 'python' },
   'crash-only': { type: 'boolean', default: false },
+  'multi-worker': { type: 'boolean', default: false },
+  'plan-only': { type: 'boolean', default: false },
 } });
-assert.ok(args.baseline && args['database-container'],
-  'Required options: --baseline BOOT_JAR --database-container LOCAL_POSTGRES');
-assert.match(args['database-container'], /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/);
 const rounds = Number(args.rounds);
 assert.ok(Number.isInteger(rounds) && rounds >= 1, 'Use a positive integer for --rounds');
+const multi = args['multi-worker'];
+const pollMs = 1000;
+const slowMs = 400;
+const multiPlan = {
+  workerCounts: [2, 4],
+  artifacts: ['baseline', 'candidate'],
+  conditions: ['fast', 'slow'],
+  rounds, warmupPerArtifactBlock: 1,
+  aEvents: 80, aSubmissionConcurrency: 8, bEvents: 40, firstBMs: 1250, bIntervalMs: 100,
+  bStartLagLimitMs: 50, terminalTimeoutMs: 180_000, receiverDrainMs: 100,
+  workerHttpConcurrencyPerJvm: 1, poolSizePerJvm: 4, heapMaxMiBPerJvm: 512, activeProcessorsPerJvm: 2,
+  pollMs, slowMs, batchSize: 20, requestTimeoutSeconds: 5, leaseSeconds: 30,
+  latency: 'API acceptedAt to receiver arrival as first HTTP attempt proxy, when all attempts are observed',
+};
+if (args['plan-only']) {
+  assert.ok(multi, '--plan-only requires --multi-worker');
+  console.log(JSON.stringify(multiPlan, null, 2));
+  process.exit(0);
+}
+
+assert.ok(args.baseline && args['database-container'],
+  'Required options: --baseline BOOT_JAR --database-container LOCAL_POSTGRES');
+assert.ok(!multi || args.candidate, '--multi-worker requires both --baseline and --candidate');
+assert.match(args['database-container'], /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/);
 
 const artifacts = [{ label: 'baseline', jar: resolve(args.baseline) }];
 if (args.candidate) artifacts.push({ label: 'candidate', jar: resolve(args.candidate) });
 await Promise.all(artifacts.map(({ jar }) => access(jar)));
 const runDirectory = await mkdtemp(resolve(args.output, 'recipient-isolation-'));
 const receiverScript = fileURLToPath(new URL('./webhook-receiver.py', import.meta.url));
-const api = 'http://127.0.0.1:18220';
+const workerPorts = [18220, 18223, 18224, 18225];
+const localApi = port => `http://127.0.0.1:${port}`;
+const api = localApi(workerPorts[0]);
 const receivers = { A: 18221, B: 18222 };
-const slowMs = 400;
 const aEvents = 12;
 const bEvents = 6;
 const firstBMs = 1250;
 const bIntervalMs = 100;
-const pollMs = 1000;
 const responses = new Map();
 const children = new Set();
 const run = promisify(execFile);
@@ -127,15 +151,18 @@ function receive(recipient, line) {
   responses.set(key, previous);
 }
 
-async function claimCount() {
-  const metric = await request(`${api}/actuator/metrics/hookrelay.delivery.claim?tag=outcome:succeeded`);
-  return metric.measurements.find(({ statistic }) => statistic === 'COUNT')?.value ?? 0;
+async function claimCount(port = workerPorts[0], outcome = 'succeeded') {
+  const metric = await request(`${localApi(port)}/actuator/metrics/hookrelay.delivery.claim?tag=outcome:${outcome}`);
+  const count = metric.measurements.find(({ statistic }) => statistic === 'COUNT')?.value;
+  assert.ok(Number.isSafeInteger(count) && count >= 0, 'Missing claim count');
+  return count;
 }
 
-async function database(query) {
+async function database(query, schema) {
+  const sql = schema ? `SET search_path TO ${schema}; ${query}` : query;
   const { stdout } = await run('docker', [
     'exec', args['database-container'], 'psql', '-X', '-v', 'ON_ERROR_STOP=1',
-    '-U', 'hook_relay', '-d', 'hook_relay', '-Atc', query,
+    '-U', 'hook_relay', '-d', 'hook_relay', '-qAtc', sql,
   ], { timeout: 10000 });
   return stdout.trim();
 }
@@ -144,12 +171,7 @@ function emit(record) {
   console.log(JSON.stringify(record));
 }
 
-function p95(values) {
-  const sorted = [...values].sort((left, right) => left - right);
-  return sorted[Math.ceil(sorted.length * 0.95) - 1];
-}
-
-async function trial(artifact, round, condition) {
+async function prepareTrial(condition) {
   const runId = randomUUID();
   const types = { A: `isolation.a.${runId}`, B: `isolation.b.${runId}` };
   const accepted = [];
@@ -171,7 +193,11 @@ async function trial(artifact, round, condition) {
     assert.equal(response.replayed, false);
     accepted.push({ recipient, orderId, submittedAtMs, ...response });
   }
+  return { accepted, enqueue };
+}
 
+async function trial(artifact, round, condition) {
+  const { accepted, enqueue } = await prepareTrial(condition);
   const count = await claimCount();
   const claimsBefore = await waitFor(async () => {
     const current = await claimCount();
@@ -226,12 +252,14 @@ async function trial(artifact, round, condition) {
   });
 }
 
-function startApp(artifact, block) {
+function startApp(artifact, block, port = workerPorts[0], schema) {
+  const jdbc = 'jdbc:postgresql://127.0.0.1:15432/hook_relay';
   return launch('java', [
     '-Xms128m', '-Xmx512m', '-XX:ActiveProcessorCount=2', '-jar', artifact.jar,
-    '--server.address=127.0.0.1', '--server.port=18220',
-  ], `${artifact.label}-${block}`, {
-    DB_URL: 'jdbc:postgresql://127.0.0.1:15432/hook_relay',
+    '--server.address=127.0.0.1', `--server.port=${port}`,
+    ...(schema ? [`--spring.flyway.default-schema=${schema}`, `--spring.datasource.hikari.maximum-pool-size=${multiPlan.poolSizePerJvm}`] : []),
+  ], `${artifact.label}-${block}${schema ? `-${port}` : ''}`, {
+    DB_URL: schema ? `${jdbc}?currentSchema=${schema}` : jdbc,
     DB_USERNAME: 'hook_relay', DB_PASSWORD: 'hook_relay',
     HOOK_RELAY_SECURITY_OPERATOR_TOKEN: 'local-demo-isolation-operator-token',
     HOOK_RELAY_SECURITY_ALLOWED_SCHEMES: 'http,https',
@@ -244,8 +272,8 @@ function startApp(artifact, block) {
   }, /Started HookRelayApplicationKt in /);
 }
 
-function waitForApp(app, label) {
-  return waitFor(async () => app.ready && (await request(`${api}/actuator/health`)).status === 'UP',
+function waitForApp(app, label, port = workerPorts[0]) {
+  return waitFor(async () => app.ready && (await request(`${localApi(port)}/actuator/health`)).status === 'UP',
     label, 60_000, app);
 }
 
@@ -263,10 +291,139 @@ async function runBlock(artifact, block, trials) {
   }
 }
 
-async function verifyCrashRecovery(artifact) {
-  let app = startApp(artifact, 'crash');
+async function claimTotals(ports) {
+  const counts = await Promise.all(ports.map(port => Promise.all([
+    claimCount(port, 'succeeded'),
+    claimCount(port, 'failed'),
+  ])));
+  return {
+    succeeded: counts.reduce((total, [succeeded]) => total + succeeded, 0),
+    failed: counts.reduce((total, [, failed]) => total + failed, 0),
+  };
+}
+
+async function readDeliveries(accepted, schema) {
+  if (accepted.length === 0) return [];
+  const ids = accepted.map(({ eventId }) => {
+    assert.match(eventId, /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/);
+    return `'${eventId}'`;
+  }).join(', ');
+  const rows = await database(`
+    SELECT coalesce(json_agg(results), '[]'::json) FROM (
+      SELECT d.event_id AS "eventId", d.id AS "deliveryId", d.status, d.attempt_count AS "attemptCount",
+             count(a.id)::int AS "recordedAttempts",
+             (count(a.id) FILTER (WHERE a.outcome <> 'SUCCEEDED'))::int AS "failedAttempts"
+      FROM webhook_deliveries d
+      LEFT JOIN webhook_delivery_attempts a ON a.delivery_id = d.id
+      WHERE d.event_id IN (${ids})
+      GROUP BY d.id
+    ) results`, schema);
+  return JSON.parse(rows);
+}
+
+async function multiTrial(artifact, round, condition, ports, schema) {
+  const { accepted, enqueue } = await prepareTrial(condition);
+  const before = await claimTotals(ports);
+  const started = performance.now();
+  const submitErrors = [];
+  const bStartLagMs = [];
+  const scheduleViolations = [];
+  let aFinishedAtMs;
+
+  async function submit(recipient, index) {
+    const submittedAtMs = Math.round(performance.now() - started);
+    try {
+      await enqueue(recipient, index, submittedAtMs);
+    } catch (error) {
+      submitErrors.push({ recipient, index, submittedAtMs, message: error.message });
+    }
+  }
+
+  async function enqueueA() {
+    for (let first = 0; first < multiPlan.aEvents; first += multiPlan.aSubmissionConcurrency) {
+      const count = Math.min(multiPlan.aEvents - first, multiPlan.aSubmissionConcurrency);
+      await Promise.all(Array.from({ length: count }, (_, index) => submit('A', first + index)));
+    }
+    aFinishedAtMs = Math.round(performance.now() - started);
+  }
+
+  async function enqueueB() {
+    for (let index = 0; index < multiPlan.bEvents; index += 1) {
+      const scheduledAt = started + multiPlan.firstBMs + index * multiPlan.bIntervalMs;
+      while (performance.now() < scheduledAt) await delay(Math.ceil(scheduledAt - performance.now()));
+      bStartLagMs.push(Math.round(performance.now() - scheduledAt));
+      await submit('B', index);
+    }
+  }
+
+  await Promise.all([enqueueA(), enqueueB()]);
+  if (aFinishedAtMs > multiPlan.firstBMs) scheduleViolations.push('A submissions extended beyond the scheduled first B');
+  if (Math.max(...bStartLagMs) > multiPlan.bStartLagLimitMs) scheduleViolations.push('A B submission missed its scheduled time by over 50 ms');
+
+  const deadline = performance.now() + multiPlan.terminalTimeoutMs;
+  let deliveries = [];
+  let allTerminal = false;
+  while (performance.now() < deadline) {
+    deliveries = await readDeliveries(accepted, schema);
+    allTerminal = deliveries.length === accepted.length &&
+      deliveries.every(row => ['SUCCEEDED', 'FAILED', 'DEAD_LETTER'].includes(row.status));
+    if (allTerminal) break;
+    await delay(250);
+  }
+  const after = await claimTotals(ports);
+  const failedClaimQueries = after.failed - before.failed;
+  const claimQueries = after.succeeded - before.succeeded + failedClaimQueries;
+  await delay(multiPlan.receiverDrainMs);
+  const results = summarizeDeliveries(accepted, deliveries, responses);
+  const completed = results.a.succeeded + results.b.succeeded;
+  const row = {
+    artifact: artifact.label, workers: ports.length, round, condition, schema, allTerminal,
+    submitted: { a: multiPlan.aEvents, b: multiPlan.bEvents }, submitErrors,
+    aFinishedAtMs, bStartLagMs, scheduleViolations, claimQueries, failedClaimQueries,
+    claimQueriesPerSucceededDelivery: completed ? claimQueries / completed : null,
+    ...results,
+  };
+  emit(row);
+  for (const { orderId } of accepted) responses.delete(orderId);
+  return row;
+}
+
+async function createRunSchema() {
+  const schema = `isolation_${randomUUID().replaceAll('-', '')}`;
+  await database(`CREATE SCHEMA ${schema}`);
+  return schema;
+}
+
+async function runMultiBlock(artifact, { round, conditions }, workers, trials) {
+  const schema = await createRunSchema();
+  const ports = workerPorts.slice(0, workers);
+  const apps = [];
   try {
-    await waitForApp(app, 'application startup');
+    const start = async port => {
+      const app = startApp(artifact, `${workers}w-${round}`, port, schema);
+      apps.push(app);
+      await waitForApp(app, `worker on ${port}`, port);
+    };
+    await start(ports[0]);
+    await Promise.all(ports.slice(1).map(start));
+    const warm = await multiTrial(artifact, 0, 'fast', ports, schema);
+    if (!warm.allTerminal || warm.submitErrors.length) throw new Error(`Warm-up did not finish cleanly in ${schema}`);
+    for (const condition of conditions) {
+      const trialResult = await multiTrial(artifact, round, condition, ports, schema);
+      trials.push(trialResult);
+      if (!trialResult.allTerminal) break;
+    }
+  } finally {
+    await Promise.all(apps.map(({ child }) => stop(child)));
+  }
+}
+
+async function verifyCrashRecovery(artifact, workers = 1) {
+  const schema = workers === 1 ? undefined : await createRunSchema();
+  const apps = [startApp(artifact, `${workers}w-crash`, workerPorts[0], schema)];
+  const [owner] = apps;
+  try {
+    await waitForApp(owner, 'application startup');
     const orderId = randomUUID();
     const eventType = `isolation.crash.${orderId}`;
     await request(`${api}/api/v1/subscriptions`, 'POST', 201, {
@@ -289,17 +446,31 @@ async function verifyCrashRecovery(artifact) {
       LEFT JOIN webhook_delivery_attempts a ON a.delivery_id = d.id
       WHERE d.id = '${held.deliveryId}'
       GROUP BY d.id`;
-    const processing = await database(stateSql);
+    const processing = await database(stateSql, schema);
     const [state, attempts, stored, deadline] = processing.split('|');
     assert.deepEqual([state, attempts, stored], ['PROCESSING', '0', '0']);
     assert.ok(Number(deadline) * 1000 > Date.now());
-    await stop(app.child, 'SIGKILL');
-    assert.equal(await database(stateSql), processing);
+    await stop(owner.child, 'SIGKILL');
+    assert.equal(await database(stateSql, schema), processing);
 
-    app = startApp(artifact, 'restarted');
-    await waitForApp(app, 'application restart');
+    // Kill while the receiver is holding the first attempt, before the HTTP timeout.
+    if (workers > 1) {
+      await Promise.all(workerPorts.slice(1, workers).map(async port => {
+        const peer = startApp(artifact, `${workers}w-crash`, port, schema);
+        apps.push(peer);
+        await waitForApp(peer, `peer on ${port}`, port);
+      }));
+      assert.ok(Number(deadline) * 1000 > Date.now(), 'Peers must be ready before lease expiry');
+      assert.equal(await database(stateSql, schema), processing);
+    }
+
+    if (workers === 1) {
+      const restarted = startApp(artifact, 'restarted');
+      apps.push(restarted);
+      await waitForApp(restarted, 'application restart');
+    }
     const recovered = await waitFor(async () => {
-      const current = await database(stateSql);
+      const current = await database(stateSql, schema);
       return current.startsWith('SUCCEEDED|') ? current : null;
     }, 'lease recovery', 45_000);
     const [finalState, completed, recorded, , started] = recovered.split('|');
@@ -309,20 +480,22 @@ async function verifyCrashRecovery(artifact) {
     assert.deepEqual(delivered.map(attempt => [attempt.deliveryId, attempt.responseStatus]), [
       [held.deliveryId, 'HELD'], [held.deliveryId, 204],
     ]);
-    emit({ test: 'crash recovery', artifact: artifact.label, deliveryId: held.deliveryId, before: 'PROCESSING|0|0',
+    emit({ test: 'crash recovery', artifact: artifact.label, workers, schema,
+      deliveryId: held.deliveryId, before: 'PROCESSING|0|0',
       after: 'SUCCEEDED|1|1', receiverAttempts: delivered.length, reclaimedAfterLeaseExpiry: true });
   } finally {
-    await stop(app.child);
+    await Promise.all(apps.map(({ child }) => stop(child)));
   }
 }
 
 emit({
   runDirectory, mode: args['crash-only'] ? 'crash' : 'measurement',
-  workers: 1, outboundConcurrency: 1, batchSize: 20, pollMs, slowMs,
-  aEvents, bEvents, firstBMs, bIntervalMs, rounds, warmupRound: 0, hostLogicalCpus: cpus().length,
+  ...(multi ? multiPlan : { workers: 1, outboundConcurrency: 1, batchSize: 20, pollMs, slowMs,
+    aEvents, bEvents, firstBMs, bIntervalMs, rounds, warmupRound: 0 }),
+  hostLogicalCpus: cpus().length,
 });
 try {
-  await Promise.all([18220, ...Object.values(receivers)].map(verifyUnusedPort));
+  await Promise.all([...(multi ? workerPorts : workerPorts.slice(0, 1)), ...Object.values(receivers)].map(verifyUnusedPort));
   for (const [recipient, port] of Object.entries(receivers)) {
     const service = launch(args.python, ['-u', receiverScript], `receiver-${recipient}`, {
       WEBHOOK_LISTEN_HOST: '127.0.0.1', WEBHOOK_LISTEN_PORT: String(port), WEBHOOK_DELAY_MILLIS: String(slowMs),
@@ -335,7 +508,28 @@ try {
     conditions: index % 2 === 0 ? ['fast', 'slow'] : ['slow', 'fast'],
   }));
   if (args['crash-only']) {
-    await verifyCrashRecovery(artifacts.at(-1));
+    if (multi) {
+      for (const workers of multiPlan.workerCounts) {
+        for (const artifact of artifacts) await verifyCrashRecovery(artifact, workers);
+      }
+    } else {
+      await verifyCrashRecovery(artifacts.at(-1));
+    }
+  } else if (multi) {
+    const measured = [];
+    try {
+      for (const scheduled of trialSchedule) {
+        const order = scheduled.round % 2 === 1 ? artifacts : [...artifacts].reverse();
+        const workerOrder = scheduled.round % 2 === 1 ? multiPlan.workerCounts : [...multiPlan.workerCounts].reverse();
+        for (const workers of workerOrder) {
+          for (const artifact of order) await runMultiBlock(artifact, scheduled, workers, measured);
+        }
+      }
+    } finally {
+      const comparison = summarizeTrials(measured, multiPlan.workerCounts, multiPlan.artifacts, rounds, multiPlan.bEvents);
+      emit({ type: 'multi-worker-comparison', comparison });
+      if (comparison.some(cell => cell.observedRounds !== rounds || cell.invalidRounds > 0)) process.exitCode = 2;
+    }
   } else if (artifacts.length === 1) {
     await runBlock(artifacts[0], 1, trialSchedule);
   } else {
