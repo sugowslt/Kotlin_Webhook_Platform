@@ -2,7 +2,17 @@
 
 [![CI](https://github.com/sugowslt/Kotlin_Webhook_Platform/actions/workflows/ci.yml/badge.svg)](https://github.com/sugowslt/Kotlin_Webhook_Platform/actions/workflows/ci.yml)
 
-Webhook 이벤트를 비동기로 전달하고 실패한 요청을 재시도하거나 격리하는 Kotlin/Spring Boot 프로젝트를 만들어봤습니다.
+웹훅 접수와 전송을 분리하고, 느린 수신처나 워커 중단이 다른 전달까지 막지 않도록 설계한 Kotlin·Spring Boot 프로젝트입니다.
+
+[동작 흐름](#동작-흐름) · [로컬 시연](#로컬-시연) · [API 예시](#api-예시) · [수신처 격리 실험](docs/recipient-isolation.md)
+
+| 상황 | HookRelay의 동작 |
+| --- | --- |
+| 같은 이벤트가 다시 들어옴 | `Idempotency-Key`를 확인하고 전달 작업을 중복 생성하지 않습니다. |
+| 수신처가 늦거나 일시적으로 실패함 | 준비된 구독을 순회하고, 재시도 가능한 실패는 다음 시도로 예약합니다. |
+| 전송 중 워커가 종료됨 | 선점 기간이 지나면 다른 워커가 회수합니다. 같은 전달이 두 번 도착할 수 있어 수신처의 중복 처리가 필요합니다. |
+
+> 로컬 PostgreSQL에서 워커 2개·4개, 총 8개 조건을 비교했습니다. 전달 4,800건이 모두 끝났고 워커 종료 후 복구도 4개 조합에서 확인했습니다. 느린 수신처의 영향은 줄었지만 선점 쿼리 수는 늘었습니다.
 
 ## 현재 상태
 
